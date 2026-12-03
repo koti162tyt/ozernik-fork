@@ -297,7 +297,53 @@ async def on_ready() -> None:
     bot.ready = True
 
 
+def _start_web_server() -> None:
+    """
+    Минимальный HTTP-сервер на порту платформы.
+
+    Render (и подобные) дают порт в PORT и проверяют, что сервис его открыл.
+    Без этого в логе «No open ports detected» и сервис считается незапущенным,
+    хотя бот работает. Discord-боту этот порт не нужен — он нужен платформе.
+    """
+    port = os.getenv("PORT")
+
+    if not port:
+        return
+
+    def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def respond() -> None:
+            try:
+                await reader.read(1024)
+                body = b'{"status":"ok"}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                    b"Connection: close\r\n\r\n" + body
+                )
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                writer.close()
+
+        asyncio.create_task(respond())
+
+    async def serve() -> None:
+        try:
+            server = await asyncio.start_server(handle, "0.0.0.0", int(port))
+            print(f"[web] health-сервер слушает порт {port}.")
+            async with server:
+                await server.serve_forever()
+        except Exception as e:
+            print(f"[web] не удалось открыть порт {port}: {e}")
+
+    asyncio.create_task(serve())
+
+
 async def main() -> None:
+    _start_web_server()
+
     async with bot:
         await bot.start(DISCORD_TOKEN_MAIN)
 
