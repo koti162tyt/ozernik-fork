@@ -1,63 +1,75 @@
 import os
 from pathlib import Path
+from getpass import getpass
 import json
-from typing import Any
+import sys
+from typing import Any, Dict
 from copy import deepcopy
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # без python-dotenv в контейнере токены всё равно берутся из окружения
+    load_dotenv = None
 
 from utilities import DataWorker
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
 ENV_PATH = BASE_DIR / ".env"
+CONFIG_PATH = BASE_DIR / "config.json"
 
 
-# ---------- .env (для локального запуска) ----------
-# На Render переменные задаются в панели Environment, поэтому .env там не нужен.
-# Локально же без этой подгрузки .env полностью игнорировался и бот падал с RuntimeError.
+def create_env_if_missing():
+    if ENV_PATH.exists():
+        return
 
-try:
-    from dotenv import load_dotenv
-except ImportError:  # python-dotenv не установлен
-    load_dotenv = None  # type: ignore[assignment]
-
-if ENV_PATH.exists():
-    if load_dotenv is None:
+    # На Render/в контейнере stdin нет: input() там просто зависает, и сервис
+    # не стартует. Токены в этом случае приходят из переменных окружения.
+    if not sys.stdin or not sys.stdin.isatty():
         print(
-            "[config] Рядом лежит .env, но пакет python-dotenv не установлен — файл игнорируется. "
-            "Установи: pip install python-dotenv"
+            "[config] .env не найден — беру токены из переменных окружения "
+            "(интерактивный ввод недоступен)."
         )
-    else:
-        load_dotenv(ENV_PATH)
-        print(f"[config] Переменные окружения подгружены из {ENV_PATH.name}")
+        return
+
+    print("Initial setup. Enter tokens.")
+
+    discord_token_main = input("Discord token: ")
+    telegram_token_main = input("Telegram main token: ")
+    telegram_token_repeater_1 = input("Telegram repeater 1 token: ")
+    telegram_token_repeater_2  = input("Telegram repeater 2 token: ")
+
+    ENV_PATH.write_text(
+        f"DISCORD_TOKEN_MAIN={discord_token_main}\n"
+        f"TELEGRAM_TOKEN_MAIN={telegram_token_main}\n"
+        f"TELEGRAM_TOKEN_REPEATER_1={telegram_token_repeater_1}\n"
+        f"TELEGRAM_TOKEN_REPEATER_2={telegram_token_repeater_2}\n",
+        encoding="utf-8"
+    )
+
+    print(".env created.")
 
 
-# ---------- ТОКЕНЫ (из окружения) ----------
+create_env_if_missing()
+
+if load_dotenv is not None:
+    load_dotenv(ENV_PATH)
 
 DISCORD_TOKEN_MAIN = os.getenv("DISCORD_TOKEN_MAIN")
 TELEGRAM_TOKEN_MAIN = os.getenv("TELEGRAM_TOKEN_MAIN")
 TELEGRAM_TOKEN_REPEATER_1 = os.getenv("TELEGRAM_TOKEN_REPEATER_1")
 TELEGRAM_TOKEN_REPEATER_2 = os.getenv("TELEGRAM_TOKEN_REPEATER_2")
 
-_missing = [
-    name for name, value in {
-        "DISCORD_TOKEN_MAIN": DISCORD_TOKEN_MAIN,
-        "TELEGRAM_TOKEN_MAIN": TELEGRAM_TOKEN_MAIN,
-        "TELEGRAM_TOKEN_REPEATER_1": TELEGRAM_TOKEN_REPEATER_1,
-        "TELEGRAM_TOKEN_REPEATER_2": TELEGRAM_TOKEN_REPEATER_2,
-    }.items()
-    if not value
-]
+if not DISCORD_TOKEN_MAIN:
+    raise RuntimeError("DISCORD_TOKEN_MAIN not found in .env")
 
-if _missing:
-    raise RuntimeError(
-        "Не заданы переменные окружения: "
-        + ", ".join(_missing)
-        + "\nЗадай их в панели Render (Environment → Environment Variables) "
-          "или локально через 'export' / '$env:' / 'set'."
-    )
+if not TELEGRAM_TOKEN_MAIN:
+    raise RuntimeError("TELEGRAM_TOKEN_MAIN not found in .env")
 
+if not TELEGRAM_TOKEN_REPEATER_1:
+    raise RuntimeError("TELEGRAM_TOKEN_REPEATER_1n ot found in .env")
 
-# ---------- ЛОКАЛЬНЫЙ КОНФИГ ----------
+if not TELEGRAM_TOKEN_REPEATER_2:
+    raise RuntimeError("TELEGRAM_TOKEN_REPEATER_2 not found in .env")
 
 CONFIG_TEMPLATE = {
     "GUILD_ID": 1324396791965417513,
@@ -66,9 +78,9 @@ CONFIG_TEMPLATE = {
         436586208450052099
     ],
     "ADMIN_ROLES_IDS": [],
+    "MODERATOR_ROLES_IDS": [],
     "MODULES": {}
 }
-
 
 class ConfigWorker(DataWorker):
     def __init__(self, path: str, setup: dict | None = None):

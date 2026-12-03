@@ -1,20 +1,59 @@
 import asyncio, os, re
+from collections import deque
 from telegram import Update, ReactionTypeEmoji
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes, MessageReactionHandler, Application # noqa
-from config_loader import config
+# Настройки старого моста: config_loader удалён 2026-09-01, прослойка читает нынешние config.json/.env.
+from modules.bridge.cogs._old_config import config
 from utilities import storage
 
 first = True
 recent = None
 
+# ID ботов моста — число в начале токена (до двоеточия). Их сообщения — это пересланное
+# из Discord, обратно не пересылаем. Фильтровать «всех ботов» нельзя: сообщения
+# анонимных админов группы Telegram подписывает ботом (GroupAnonymousBot).
+BRIDGE_BOT_IDS: set[int] = set()
+
+# Уже пересланные сообщения (чат, ID): одно сообщение — в Discord не больше одного раза.
+# Кейс 2026-10-24: после перезагрузки модуля Telegram опрашивали две пары ботов с одними
+# токенами, getUpdates отдавал одно и то же обоим — сообщение приходило в Discord дважды.
+_SEEN_LIMIT = 1000
+_seen_order: deque = deque()
+_seen: set[tuple[int, int]] = set()
+
+
+def bot_id_from_token(token: str) -> int | None:
+    head = (token or '').split(':', 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def is_bridge_bot(user) -> bool:
+    return user is not None and user.id in BRIDGE_BOT_IDS
+
+
+def first_time_seen(chat_id: int, message_id: int) -> bool:
+    """True — сообщение видим впервые (и запоминаем его); False — уже было."""
+    key = (chat_id, message_id)
+    if key in _seen:
+        return False
+
+    _seen.add(key)
+    _seen_order.append(key)
+    if len(_seen_order) > _SEEN_LIMIT:
+        _seen.discard(_seen_order.popleft())
+    return True
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE): # noqa
     global first
-    print(update.effective_chat.id)
-    if update.effective_chat.id != config.BR_TELEGRAM_CHANNEL_ID:
+    message = update.effective_message
+    if message is None or update.effective_chat.id != config.BR_TELEGRAM_CHANNEL_ID:
+        return
+    if message.from_user is None or is_bridge_bot(message.from_user):
+        return
+    if not first_time_seen(update.effective_chat.id, message.message_id):
         return
     first = True
-
-    message = update.message
 
     user = message.from_user
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -41,10 +80,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE): # noqa
 
     # Profile photo:
     try:
-        photos = await context._bot.get_user_profile_photos(user.id, limit=1)
+        photos = await context.bot.get_user_profile_photos(user.id, limit=1)
         if photos.total_count > 0:
             file_id = photos.photos[0][0].file_id
-            file = await context._bot.get_file(file_id)
+            file = await context.bot.get_file(file_id)
             avatar_url = file.file_path
     except Exception as e:
         print(f"Error getting {user.username} avatar: {e}")
@@ -53,21 +92,21 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE): # noqa
     if message.photo:  # Photo
         best_photo = message.photo[-1]
         if best_photo.file_unique_id not in downloaded_ids:
-            tg_file = await context._bot.get_file(best_photo.file_id)
+            tg_file = await context.bot.get_file(best_photo.file_id)
             image_path = f"{base_dir}/temp/{tg_file.file_unique_id}.jpg"
             await tg_file.download_to_drive(image_path)
             files.append(image_path)
             downloaded_ids.add(best_photo.file_unique_id)
 
     if message.video: # Video
-        tg_file = await context._bot.get_file(message.video.file_id)
+        tg_file = await context.bot.get_file(message.video.file_id)
         video_path = f"{base_dir}/temp/{tg_file.file_unique_id}.mp4"
         await tg_file.download_to_drive(video_path)
         files.append(video_path)
 
     if message.animation: # GIF (animation)
         if message.animation.file_unique_id not in downloaded_ids:
-            tg_file = await context._bot.get_file(message.animation.file_id)
+            tg_file = await context.bot.get_file(message.animation.file_id)
             original_ext = os.path.splitext(tg_file.file_path)[1] or ".mp4"
             file_path = f"{base_dir}/temp/{tg_file.file_unique_id}{original_ext}"
             await tg_file.download_to_drive(file_path)
@@ -76,7 +115,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE): # noqa
 
     if message.sticker:
         if message.sticker.file_unique_id not in downloaded_ids:
-            tg_file = await context._bot.get_file(message.sticker.file_id)
+            tg_file = await context.bot.get_file(message.sticker.file_id)
             ext = ".tgs" if message.sticker.is_animated else ".webp"
             file_path = f"{base_dir}/temp/{message.sticker.file_unique_id}{ext}"
             await tg_file.download_to_drive(file_path)
@@ -85,20 +124,20 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE): # noqa
 
     if message.document: # Document (any file)
         if message.document.file_unique_id not in downloaded_ids:
-            tg_file = await context._bot.get_file(message.document.file_id)
+            tg_file = await context.bot.get_file(message.document.file_id)
             file_path = f"{base_dir}/temp/{tg_file.file_unique_id}_{message.document.file_name}"
             await tg_file.download_to_drive(file_path)
             files.append(file_path)
             downloaded_ids.add(message.document.file_unique_id)
 
     if message.voice: # Voice message
-        tg_file = await context._bot.get_file(message.voice.file_id)
+        tg_file = await context.bot.get_file(message.voice.file_id)
         voice_path = f"{base_dir}/temp/{tg_file.file_unique_id}.ogg"
         await tg_file.download_to_drive(voice_path)
         files.append(voice_path)
 
     if message.video_note: # Video circle # noqa
-        tg_file = await context._bot.get_file(message.video_note.file_id)
+        tg_file = await context.bot.get_file(message.video_note.file_id)
         vnote_path = f"{base_dir}/temp/{tg_file.file_unique_id}.mp4" # noqa
         await tg_file.download_to_drive(vnote_path)
         files.append(vnote_path)
@@ -249,7 +288,9 @@ async def do_request(bot_list):
 
 async def on_message_edit(update: Update, context: ContextTypes.DEFAULT_TYPE): # noqa
     edited = update.edited_message
-    if not edited:
+    if not edited or update.effective_chat.id != config.BR_TELEGRAM_CHANNEL_ID:
+        return
+    if is_bridge_bot(edited.from_user):
         return
 
     tel_message_id = edited.message_id
@@ -264,6 +305,9 @@ async def on_message_edit(update: Update, context: ContextTypes.DEFAULT_TYPE): #
             reply_hat = link[2]
             break
 
+    if message_id is None:  # сообщение не пересылалось — править в Discord нечего
+        return
+
     storage.add_req({'way':       'discord',
                      'request':   'edit',
                      'message_id': message_id,
@@ -277,7 +321,7 @@ async def handle_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE): #
     if not reaction.new_reaction:
         return
 
-    if user.id == context._bot.id:
+    if user is None or user.id == context.bot.id or is_bridge_bot(user):
         return
 
     if update.effective_chat.id != config.BR_TELEGRAM_CHANNEL_ID:
@@ -308,30 +352,66 @@ async def handle_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE): #
         'emoji':      emoji
     })
 
-async def start_telegram_bot():
+class TelegramBridge:
+    """
+    Запущенная Telegram-часть моста: два бота и фоновые задачи. stop() останавливает всё.
+
+    Раньше остановки не было: при выгрузке модуля боты продолжали опрашивать Telegram,
+    а повторная загрузка запускала вторую пару с теми же токенами — отсюда дубли.
+    """
+
+    def __init__(self, apps: list[Application]):
+        self.apps = apps
+        self.tasks: list[asyncio.Task] = []
+
+    async def stop(self) -> None:
+        for task in self.tasks:
+            task.cancel()
+
+        for app in self.apps:
+            # Каждый шаг отдельно: незапущенный опросчик/приложение бросает ошибку — это нормально.
+            for step in (app.updater.stop, app.stop, app.shutdown):
+                try:
+                    await step()
+                except Exception: # noqa
+                    pass
+
+
+async def start_telegram_bot() -> TelegramBridge | None:
     app1 = ApplicationBuilder().token(config.TELEGRAM_TOKEN_1).connect_timeout(30).read_timeout(30).build()
     app2 = ApplicationBuilder().token(config.TELEGRAM_TOKEN_2).connect_timeout(30).read_timeout(30).build()
+
+    BRIDGE_BOT_IDS.clear()
+    BRIDGE_BOT_IDS.update(
+        bot_id for bot_id in map(bot_id_from_token, (config.TELEGRAM_TOKEN_1, config.TELEGRAM_TOKEN_2)) if bot_id
+    )
 
     app1.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.UpdateType.EDITED_MESSAGE, on_message))
     app1.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, on_message_edit))
     app2.add_handler(MessageReactionHandler(handle_reaction))
 
+    bridge = TelegramBridge([app1, app2])
+
     try:
         await app1.initialize()
         await app1.start()
         await app1.updater.start_polling()
-    except Exception as e:
-        print(f'Error launching Telegram bot 2: {e}')
-        return
 
-    try:
         await app2.initialize()
         await app2.start()
         await app2.updater.start_polling(allowed_updates=["message", "edited_message", "message_reaction", "handle_reply"])
+    except asyncio.CancelledError:
+        # Модуль выгрузили во время запуска — не оставлять полузапущенных ботов.
+        await bridge.stop()
+        raise
     except Exception as e:
-        print(f'Error launching Telegram bot 1: {e}')
-        return
+        print(f'Ошибка запуска Telegram-ботов моста: {e}')
+        await bridge.stop()
+        return None
 
-    asyncio.create_task(send_tel_message([app1.bot, app2.bot]))
-    asyncio.create_task(do_request([app1.bot, app2.bot]))
+    bridge.tasks = [
+        asyncio.create_task(send_tel_message([app1.bot, app2.bot])),
+        asyncio.create_task(do_request([app1.bot, app2.bot])),
+    ]
+    return bridge
 

@@ -1,7 +1,8 @@
 import os, re, html, discord, asyncio, random
 from discord.ext import commands, tasks
 
-from config_loader import config
+# Настройки старого моста: config_loader удалён 2026-09-01, прослойка читает нынешние config.json/.env.
+from modules.bridge.cogs._old_config import config
 from utilities import storage
 
 
@@ -14,6 +15,12 @@ class BridgeDiscord(commands.Cog):
 
         self.send_dis_message.start()
         self.do_request.start()
+
+    async def cog_unload(self):
+        # Циклы tasks.loop сами не останавливаются при выгрузке кога: без этого после
+        # перезагрузки модуля работали бы два цикла отправки.
+        self.send_dis_message.cancel()
+        self.do_request.cancel()
 
     # -------------------------
     #        ON MESSAGE
@@ -320,8 +327,7 @@ class BridgeDiscord(commands.Cog):
 
 
 async def setup(bot):
-    # await bot.add_cog(BridgeDiscord(bot))
-    pass
+    await bot.add_cog(BridgeDiscord(bot))
 
 class DefaultAvatar:
     _avatars = {
