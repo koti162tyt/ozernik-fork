@@ -1,3 +1,6 @@
+# Warning
+This repository is a fork.
+The original repository: [original repo](https://github.com/Berej/ozernik-bot)
 # Ozernik Discord Bot
 
 Ozernik is a custom Discord bot developed exclusively for the [Озёрники](https://discord.com/invite/VjtB5CQ) server.
