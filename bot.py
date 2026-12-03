@@ -341,8 +341,56 @@ def _start_web_server() -> None:
     asyncio.create_task(serve())
 
 
+def _start_self_ping() -> None:
+    """
+    Пингует собственный внешний URL, чтобы бесплатный инстанс Render не засыпал.
+
+    Render гасит бесплатный веб-сервис после ~15 минут без входящих запросов,
+    и бот «просыпается» только когда кто-то придёт. Признак в логе — блок
+    «Detected service running on port» и старт заново.
+
+    Важно: пинговать надо ВНЕШНИЙ адрес (RENDER_EXTERNAL_URL), а не localhost —
+    запрос к 127.0.0.1 не проходит через балансировщик и не считается активностью.
+    """
+    url = os.getenv("SELF_PING_URL") or os.getenv("RENDER_EXTERNAL_URL")
+
+    if not url:
+        return
+
+    if not url.startswith("http"):
+        url = "https://" + url
+
+    url = url.rstrip("/") + "/health"
+
+    async def loop() -> None:
+        # Даём сервису подняться, чтобы первый пинг не ушёл в пустоту.
+        await asyncio.sleep(60)
+
+        try:
+            import aiohttp
+        except ImportError:
+            print("[self-ping] aiohttp не установлен — self-ping отключён.")
+            return
+
+        async with aiohttp.ClientSession() as session:
+            while True:
+                try:
+                    async with session.get(
+                        url, timeout=aiohttp.ClientTimeout(total=30)
+                    ) as response:
+                        print(f"[self-ping] {url} → {response.status}")
+
+                except Exception as e:
+                    print(f"[self-ping] ошибка запроса: {e}")
+
+                await asyncio.sleep(600)
+
+    asyncio.create_task(loop())
+
+
 async def main() -> None:
     _start_web_server()
+    _start_self_ping()
 
     async with bot:
         await bot.start(DISCORD_TOKEN_MAIN)

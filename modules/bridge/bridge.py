@@ -388,23 +388,19 @@ class Bridge(commands.Cog):
             print(e)
 
     async def cog_unload(self):
-        if self.telegram.app_main and self.telegram.app_main.updater.running:
-            await self.telegram.app_main.updater.stop()
+        # Проверяем каждое приложение: если start() упал на середине,
+        # часть из них осталась None, и обращение к .updater дало бы AttributeError.
+        for app in (self.telegram.app_main,
+                    self.telegram.app_repeater1,
+                    self.telegram.app_repeater2):
+            if app is None:
+                continue
 
-        await self.telegram.app_main.stop()
-        await self.telegram.app_main.shutdown()
+            if app.updater and app.updater.running:
+                await app.updater.stop()
 
-        if self.telegram.app_repeater1 and self.telegram.app_repeater1.updater.running:
-            await self.telegram.app_repeater1.updater.stop()
-
-        await self.telegram.app_repeater1.stop()
-        await self.telegram.app_repeater1.shutdown()
-
-        if self.telegram.app_repeater2 and self.telegram.app_repeater2.updater.running:
-            await self.telegram.app_repeater2.updater.stop()
-
-        await self.telegram.app_repeater2.stop()
-        await self.telegram.app_repeater2.shutdown()
+            await app.stop()
+            await app.shutdown()
 
     async def send_log(self, text: str, error: bool = True, func_name: str | None = None,
                        user: discord.User | None = None):
@@ -651,6 +647,54 @@ class Bridge(commands.Cog):
 
         except Exception as e:
             print(f"on_message error: {e}")
+
+    async def edit_webhook_message(
+            self,
+            chat_link: DataTypes.ChatLink,
+            discord_message_id: int,
+            text: str,
+    ) -> None:
+        """Правит сообщение моста в Discord (оно отправлено вебхуком, не ботом)."""
+        try:
+            channel = self.bot.get_channel(chat_link.discord_channel_id)
+            webhook = await self.get_webhook(channel)
+
+            await webhook.edit_message(
+                message_id=discord_message_id,
+                content=text,
+            )
+
+        except discord.NotFound:
+            print(f'edit_webhook_message: сообщение {discord_message_id} в Discord не найдено.')
+
+        except Exception as e:
+            print(f'edit_webhook_message error: {e}')
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        """
+        Правка сообщения в Discord → правит копию в каждом Telegram-чате связки.
+
+        Правки приходят и для вложений (embed), поэтому сверяем текст:
+        если он не изменился — ничего не делаем.
+        """
+        try:
+            if after.webhook_id:
+                return
+
+            if before.content == after.content:
+                return
+
+            links = self.db.get_message_links_by_discord(after.id)
+            if not links:
+                return
+
+            text = await self.telegram.get_text(after, have_title=False)
+
+            for link in links:
+                await self.telegram.edit_telegram_message(link, text)
+
+        except Exception as e:
+            print(f'on_message_edit error: {e}')
 
     async def on_user_message(self, message: discord.Message, chat_link: DataTypes.ChatLink):
         """Заглушка — реализация должна быть в вашем проекте. Дефолт — репитер."""
@@ -1040,6 +1084,59 @@ class Telegram:
         else:
             return self.app_repeater2.bot, replace
 
+    async def edit_telegram_message(self, message_link: DataTypes.MessageLink, text: str) -> None:
+        """
+        Правит сообщение в Telegram по сохранённой связке.
+
+        Кем отправлено — тем и правим: у бота есть право менять только свои
+        сообщения, поэтому берём того же отправителя, что и при создании.
+        """
+        chat_link = message_link.chat_link
+
+        bot = self.app_main.bot
+
+        if message_link.repeater_id:
+            for app in (self.app_repeater1, self.app_repeater2):
+                if app is not None and app.bot.id == message_link.repeater_id:
+                    bot = app.bot
+                    break
+
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_link.telegram_chat_id,
+                message_id=message_link.telegram_message_id,
+                text=text,
+                parse_mode='HTML',
+                disable_web_page_preview=True,
+            )
+
+            self.cog.db.set_message_text(message_link.id, text)
+
+        except telegram.error.BadRequest as e:
+            # «message is not modified» — Telegram считает текст прежним, это не ошибка.
+            if 'not modified' not in str(e).lower():
+                print(f'edit_telegram_message (текст) не удалось: {e}')
+                await self._edit_telegram_caption(message_link, text, bot)
+
+        except telegram.error.Forbidden as e:
+            print(f'edit_telegram_message: нет прав на правку сообщения {message_link.telegram_message_id}: {e}')
+
+        except Exception as e:
+            print(f'edit_telegram_message error: {e}')
+
+    async def _edit_telegram_caption(self, message_link: DataTypes.MessageLink, text: str, bot: Bot) -> None:
+        """Подпись у медиа правится отдельным методом."""
+        try:
+            await bot.edit_message_caption(
+                chat_id=message_link.chat_link.telegram_chat_id,
+                message_id=message_link.telegram_message_id,
+                caption=text,
+                parse_mode='HTML',
+            )
+            self.cog.db.set_message_text(message_link.id, text)
+        except Exception as e:
+            print(f'edit_telegram_message (подпись) не удалось: {e}')
+
     def get_sender_bot(self, chat_link: DataTypes.ChatLink, user_id: int) -> telegram.Bot:
         """
         Кем отправлять сообщение в чат: ретранслятором (как в Discord → TG),
@@ -1350,9 +1447,15 @@ class Telegram:
             print('get_text error: ', e)
 
     def is_repeater(self, user_id: int) -> bool:
-        if user_id in (self.app_repeater1.bot.id, self.app_repeater2.bot.id):
-            return True
-        return False
+        # Приложения создаются в start(); до этого и при неудачном старте
+        # они None — обращение к .bot дало бы AttributeError.
+        repeater_ids = {
+            app.bot.id
+            for app in (self.app_repeater1, self.app_repeater2)
+            if app is not None
+        }
+
+        return user_id in repeater_ids
 
     @staticmethod
     def get_media_kind(file_path: str) -> str:
@@ -1787,6 +1890,83 @@ class Telegram:
             if group_id not in self.album_tasks:
                 self.album_tasks[group_id] = asyncio.create_task(self.process_album(source_link, group_id))
 
+    async def upd_on_edited_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):  # noqa
+        """
+        Правка сообщения в Telegram → правит копию в Discord и в других TG-чатах.
+
+        Telegram присылает новое содержимое только для сообщений, которые бот
+        «видит»; служебные и наши собственные правки отсекаем.
+        """
+        try:
+            message = update.edited_message or update.edited_channel_post
+
+            if message is None:
+                return None
+
+            self.add_chat(update.effective_chat)
+
+            if message.from_user is not None and self.is_repeater(message.from_user.id):
+                return None
+
+            if message.from_user is not None and message.from_user.id == self.app_main.bot.id:
+                return None
+
+            thread_id = -1
+            if message.message_thread_id and update.effective_chat.is_forum:
+                thread_id = message.message_thread_id
+
+            source_link = self.cog.db.get_chat_link(
+                chat_id=update.effective_chat.id,
+                chat_type='telegram',
+                thread_id=thread_id,
+            )
+
+            if not source_link:
+                return None
+
+            message_link = self.cog.db.get_message_link(
+                message_id=message.message_id,
+                mess_type='telegram',
+                chat_link_id=source_link.id,
+            )
+
+            if message_link is None:
+                return None
+
+            asyncio.create_task(self.process_edited_message(message, source_link, message_link))
+
+        except Exception as e:
+            print(f'upd_on_edited_message error: {e}')
+
+    async def process_edited_message(
+            self,
+            message: telegram.Message,
+            source_link: DataTypes.ChatLink,
+            message_link: DataTypes.MessageLink,
+    ) -> None:
+        """Новый текст — в Discord (вебхуком) и в остальные TG-чаты связки."""
+        content, reply_block = await self.cog.get_content(
+            message, source_link, for_telegram=True
+        )
+
+        text = reply_block + content
+
+        # --- Telegram-копии в других чатах ---
+        for peer in self.cog.db.get_linked_telegram_peers(source_link):
+            peer_link = self.cog.db.get_peer_telegram_message_link(
+                link_chat_id=peer.id,
+                discord_message_id=message_link.discord_message_id,
+            )
+
+            if peer_link is not None:
+                await self.edit_telegram_message(peer_link, text)
+
+        # --- сообщение в Discord ---
+        if message_link.discord_message_id:
+            await self.cog.edit_webhook_message(
+                source_link, message_link.discord_message_id, reply_block + content
+            )
+
     async def upd_on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):  # noqa
         try:
             self.add_chat(update.effective_chat)
@@ -2036,6 +2216,15 @@ class Telegram:
             )
         )
 
+        # Правки сообщений: Telegram присылает их отдельным типом обновления,
+        # который первый хендлер выше намеренно отсекает.
+        self.app_main.add_handler(
+            MessageHandler(
+                filters.UpdateType.EDITED_MESSAGE | filters.UpdateType.EDITED_CHANNEL_POST,
+                self.upd_on_edited_message
+            )
+        )
+
     async def start(self):
         tokens = {
             'TELEGRAM_TOKEN_MAIN': TELEGRAM_TOKEN_MAIN,
@@ -2097,6 +2286,24 @@ class Telegram:
             await self.app_repeater1.bot.get_me()
             await self.app_repeater2.bot.get_me()
 
+            # Диагностика: webhook и число необработанных апдейтов по каждому боту.
+            # Если pending растёт, а наш процесс живой — токен опрашивает кто-то ещё
+            # (второй Render-сервис, старый деплой или локальный запуск).
+            for name, app in (
+                ('MAIN', self.app_main),
+                ('REPEATER_1', self.app_repeater1),
+                ('REPEATER_2', self.app_repeater2),
+            ):
+                try:
+                    info = await app.bot.get_webhook_info()
+                    print(
+                        f'[bridge] {name}: @{app.bot.username}, '
+                        f'webhook={info.url or "нет"}, '
+                        f'pending_updates={info.pending_update_count}'
+                    )
+                except Exception as e:
+                    print(f'[bridge] {name}: не удалось получить webhook info: {e}')
+
             self.setup_handlers()
 
         except Exception as e:
@@ -2113,9 +2320,12 @@ class Telegram:
             return
 
         try:
+            # Ретрансляторам поллинг НЕ нужен: у них нет обработчиков, они только
+            # отправляют сообщения. А getUpdates опрашивает токен у Telegram —
+            # если его же опрашивает кто-то ещё (второй сервис, старый деплой),
+            # получается Conflict. Без polling отправка работает нормально.
             await self.app_repeater1.initialize()
             await self.app_repeater1.start()
-            await self.app_repeater1.updater.start_polling()
             print("Первый стандартный telegram ретранслятор запущен.")
         except Exception as e:
             print(f'Ошибка запуска первого стандартного telegram ретранслятора: {e}')
@@ -2124,7 +2334,6 @@ class Telegram:
         try:
             await self.app_repeater2.initialize()
             await self.app_repeater2.start()
-            await self.app_repeater2.updater.start_polling()
             print("Второй стандартный telegram ретранслятор запущен.")
         except Exception as e:
             print(f'Ошибка запуска второго стандартного telegram ретранслятора: {e}')

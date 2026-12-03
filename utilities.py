@@ -1453,6 +1453,58 @@ class BridgeDatabase(Database):
         row = cur.fetchone()
         return row['telegram_message_id'] if row else None
 
+    def get_peer_telegram_message_link(self, link_chat_id: int,
+                                       discord_message_id: int) -> DataTypes.MessageLink | None:
+        """Связка сообщения в конкретном TG-чате (для правок копий)."""
+        if not discord_message_id:
+            return None
+
+        cur = self.execute("""
+            SELECT *
+            FROM messages
+            WHERE link_chat_id = ?
+              AND discord_message_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+        """, (link_chat_id, discord_message_id))
+
+        row = cur.fetchone()
+        if row is None:
+            return None
+
+        chat_link = self.get_chat_link(row['link_chat_id'], 'link_id')
+
+        return DataTypes.MessageLink(row, chat_link)
+
+    def get_message_links_by_discord(self, discord_message_id: int) -> list[DataTypes.MessageLink]:
+        """Все копии одного Discord-сообщения во всех Telegram-чатах связки.
+
+        Нужно для правок: у сообщения в каждом TG-чате свой message_id.
+        """
+        if not discord_message_id:
+            return []
+
+        cur = self.execute(
+            "SELECT * FROM messages WHERE discord_message_id = ? ORDER BY id",
+            (discord_message_id,),
+        )
+
+        links = []
+        for row in cur.fetchall():
+            chat_link = self.get_chat_link(row['link_chat_id'], 'link_id')
+            if chat_link is not None:
+                links.append(DataTypes.MessageLink(row, chat_link))
+
+        return links
+
+    def set_message_text(self, message_link_id: int, text: str | None) -> None:
+        """Обновляет сохранённый текст сообщения после правки."""
+        with self.transaction():
+            self.execute(
+                "UPDATE messages SET text = ? WHERE id = ?",
+                (text, message_link_id),
+            )
+
     def del_chat_link(self, link_id: int) -> DataTypes.ChatLink | None:
         with self.transaction():
             cur = self.execute("""
